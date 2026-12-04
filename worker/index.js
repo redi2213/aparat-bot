@@ -41,7 +41,7 @@ import { addHistoryEntry, purgeHistoryByStorage } from "./state/history.js";
 import { isAdmin, recordUsage, listUsers } from "./state/users.js";
 import { detectStorage, STORAGE_GITHUB, STORAGE_ARVAN } from "./storage/detect.js";
 import { handleDownload, handleAppSign } from "./download.js";
-import { runScheduled } from "./telegram/batch.js";
+import { runScheduled, drainQueue } from "./telegram/batch.js";
 
 export default {
   // Cron (every minute, see wrangler.toml): starts queued jobs as capacity frees up
@@ -62,7 +62,7 @@ export default {
     }
 
     if (request.method === "POST" && url.pathname === "/internal/history-add") {
-      return handleHistoryAdd(request, env);
+      return handleHistoryAdd(request, env, ctx);
     }
 
     if (request.method === "POST" && url.pathname === "/internal/history-purge") {
@@ -115,7 +115,7 @@ export default {
  * internal upload never counts against the admin-backed internal quota,
  * since the user's own provider account was billed, not the admin's.
  */
-async function handleHistoryAdd(request, env) {
+async function handleHistoryAdd(request, env, ctx) {
   const secretHeader = request.headers.get("X-Internal-Secret");
   if (secretHeader !== env.INTERNAL_SECRET) {
     return new Response("Forbidden", { status: 403 });
@@ -161,6 +161,12 @@ async function handleHistoryAdd(request, env) {
       if (!skipUsage) {
         await recordUsage(env, userId, storageKind, fileSize || 0, admin);
       }
+    }
+
+    // A job just finished: start the next queued item right away instead of
+    // waiting for the minute cron.
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(drainQueue(env, ctx, { finishing: 1 }).catch((e) => console.error("drainQueue error:", e)));
     }
 
     return new Response("OK", { status: 200 });
