@@ -22,7 +22,7 @@
 // cancel).
 
 import { sendMessage, sendMessageGetId, editMessageText, answerCallbackQuery } from "./client.js";
-import { addPending, handleBatchCallback } from "./batch.js";
+import { addPending, handleBatchCallback, handleAutoStartCallback, handleAutoStartReply } from "./batch.js";
 import { detectForward, detectMedia, mediaLabelFa, sourceLabelFa } from "./forward.js";
 import { isDirectUrl, maxAllowedBytes, probeDirectUrl } from "./directUrl.js";
 import { dispatchGithubEvent, getLatestRunId, findRunIdAfterDispatch, cancelWorkflowRun } from "../github/dispatch.js";
@@ -115,6 +115,12 @@ export async function handleMessage(message, env, ctx) {
   const existingSession = await getSession(env, userId);
   if (existingSession && existingSession.stage === "awaiting_name" && text) {
     await handleCustomNameReply(env, userId, chatId, text, existingSession);
+    return;
+  }
+
+  // Waiting for a typed "auto-start seconds" value (Settings > شروع خودکار).
+  if (existingSession && existingSession.stage === "awaiting_autostart" && text) {
+    await handleAutoStartReply(env, userId, chatId, text);
     return;
   }
 
@@ -649,6 +655,11 @@ export async function handleCallback(callback, env, ctx) {
 
   if (data.startsWith("storage_fail_")) {
     await handleStorageFailureChoice(env, callback, userId, chatId, messageId, data, ctx);
+    return;
+  }
+
+  if (data === "settings_autostart" || data.startsWith("autosec_")) {
+    await handleAutoStartCallback(env, callback, userId, chatId, messageId, data);
     return;
   }
 

@@ -338,6 +338,7 @@ export function settingsKeyboard({ isAdmin }) {
     rows.push([{ text: "🔑 کلید آروان شخصی من", callback_data: "settings_my_key" }]);
     rows.push([{ text: "📊 وضعیت سهمیه من", callback_data: "settings_my_quota" }]);
   }
+  rows.push([{ text: "⏱ شروع خودکار", callback_data: "settings_autostart" }]);
   rows.push([{ text: "🔙 بازگشت", callback_data: "menu_main" }]);
   return { inline_keyboard: rows };
 }
