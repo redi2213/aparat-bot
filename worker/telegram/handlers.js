@@ -145,7 +145,10 @@ export async function handleMessage(message, env, ctx) {
   // Forwarded message: check this before plain text routing, since a
   // forwarded message might carry media with no text/caption at all.
   const forward = detectForward(message);
-  if (forward.isForwarded) {
+  // Also treat a plain (non-forwarded) message that carries a file as a
+  // download: forwards with "hide sender name", copies and uploads have no
+  // forward info at all, but the file is still in this chat with the bot.
+  if (forward.isForwarded || detectMedia(message).hasMedia) {
     await handleForwardedMessage(message, forward, env, userId, chatId, ctx);
     return;
   }
