@@ -9,7 +9,8 @@
 //   - every file auto-starts AUTO_START_SECONDS after ITS OWN arrival (no
 //     timer reset); files arriving at the same moment are started together;
 //   - at most MAX_PARALLEL runs are active on GitHub at once; the rest wait in
-//     a KV queue and are started by the minute cron (runScheduled).
+//     a KV queue and are started as soon as a job reports it finished
+//     (drainQueue via /internal/history-add), with the minute cron as backup.
 //
 // A single pending file can still be opened in the old options menu
 // (zip / rename / storage) with the "settings" button; batches use defaults.
@@ -147,12 +148,21 @@ async function enqueue(env, userId, chatId, session) {
   await setFlag(env);
 }
 
+async function startSafe(env, userId, chatId, session, ctx) {
+  try {
+    await startJob(env, userId, chatId, null, session, ctx, { keepSession: true });
+  } catch (err) {
+    console.error("startJob failed:", err);
+  }
+}
+
 async function dispatchItems(env, userId, chatId, items, ctx) {
   const admin = isAdmin(userId, env);
   let free = MAX_PARALLEL - (await countActiveRuns(env));
   let queued = 0;
   let rejected = 0;
 
+  const toStart = [];
   for (const item of items) {
     const session = toSession(item);
     const quota = await checkQuota(env, userId, "external", session.knownSize || session.expectedSize || null, admin);
@@ -162,13 +172,16 @@ async function dispatchItems(env, userId, chatId, items, ctx) {
     }
     if (free > 0) {
       free--;
-      // Sequential + awaited run lookup so each job's run id is matched correctly.
-      await startJob(env, userId, chatId, null, session, ctx, { keepSession: true, awaitLocate: true });
+      toStart.push(session);
     } else {
       await enqueue(env, userId, chatId, session);
       queued++;
     }
   }
+
+  // All free slots are dispatched at the same time; the run lookup (cancel
+  // button) happens in the background and never delays the dispatch.
+  await Promise.all(toStart.map((session) => startSafe(env, userId, chatId, session, ctx)));
 
   if (queued) {
     await sendMessage(
@@ -226,6 +239,33 @@ export async function handleBatchCallback(env, callback, userId, chatId, message
 }
 
 /**
+ * Starts queued items (oldest first) while fewer than MAX_PARALLEL runs are
+ * active, all of them at the same time. Called by the minute cron and, with
+ * `finishing: 1`, right when a running job reports it is done (its own run is
+ * still "in progress" at that moment, so it is not counted).
+ */
+export async function drainQueue(env, ctx, { finishing = 0 } = {}) {
+  const q = await env.STATE.list({ prefix: "q:", limit: 50 });
+  if (!q.keys.length) return;
+  const free = MAX_PARALLEL - Math.max(0, (await countActiveRuns(env)) - finishing);
+  if (free <= 0) return;
+
+  const jobs = [];
+  for (const { name } of q.keys) {
+    if (jobs.length >= free) break;
+    const raw = await env.STATE.get(name);
+    await env.STATE.delete(name);
+    if (!raw) continue;
+    try {
+      jobs.push(JSON.parse(raw));
+    } catch {
+      // skip corrupt entry
+    }
+  }
+  await Promise.all(jobs.map((job) => startSafe(env, job.userId, job.chatId, job.session, ctx)));
+}
+
+/**
  * Minute cron: (1) flush pending batches whose auto-start timer got lost,
  * (2) start queued items while fewer than MAX_PARALLEL runs are active.
  */
@@ -256,24 +296,7 @@ export async function runScheduled(env, ctx) {
   }
 
   // 2. queue
-  const q = await env.STATE.list({ prefix: "q:", limit: 50 });
-  if (q.keys.length) {
-    let free = MAX_PARALLEL - (await countActiveRuns(env));
-    for (const { name } of q.keys) {
-      if (free <= 0) break;
-      const raw = await env.STATE.get(name);
-      await env.STATE.delete(name);
-      if (!raw) continue;
-      let job;
-      try {
-        job = JSON.parse(raw);
-      } catch {
-        continue;
-      }
-      free--;
-      await startJob(env, job.userId, job.chatId, null, job.session, ctx, { keepSession: true, awaitLocate: true });
-    }
-  }
+  await drainQueue(env, ctx);
 
   // 3. nothing left to watch -> stop the cron from doing list calls
   const restQ = await env.STATE.list({ prefix: "q:", limit: 1 });
