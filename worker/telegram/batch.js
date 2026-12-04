@@ -6,8 +6,8 @@
 // its OWN pending KV key (so several files arriving at the same moment never
 // overwrite each other), then:
 //   - an ack message with [start all] [cancel] buttons is shown;
-//   - after AUTO_START_SECONDS without a newer arrival, everything pending
-//     starts automatically (each new file resets the timer);
+//   - every file auto-starts AUTO_START_SECONDS after ITS OWN arrival (no
+//     timer reset); files arriving at the same moment are started together;
 //   - at most MAX_PARALLEL runs are active on GitHub at once; the rest wait in
 //     a KV queue and are started by the minute cron (runScheduled).
 //
@@ -28,6 +28,7 @@ const PENDING_TTL = 3600;
 const QUEUE_TTL = 6 * 3600;
 const FLAG_KEY = "work:flag";
 const STALE_PENDING_MS = 40 * 1000;
+const BURST_WINDOW_MS = 1500;
 const NO_KB = { inline_keyboard: [] };
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -48,7 +49,7 @@ async function listPending(env, userId) {
 function ackText(n) {
   return (
     `📥 ${n} مورد در انتظار شروع\n` +
-    `⏱ اگه تا ${AUTO_START_SECONDS} ثانیه کاری نکنید، خودکار شروع می‌شه.\n` +
+    `⏱ هر فایل ${AUTO_START_SECONDS} ثانیه بعد از رسیدنش خودکار شروع می‌شه.\n` +
     "فایل‌های بعدی رو هم می‌تونید بفرستید."
   );
 }
@@ -65,43 +66,46 @@ function ackKeyboard(n) {
 }
 
 /**
- * Stores one file/link as pending, shows the ack message and arms the
- * auto-start timer. `item` is a session-shaped object (source, link, ...).
+ * Stores one file/link as pending, shows the ack message and arms ITS OWN
+ * auto-start timer (no reset when more files arrive). `item` is a
+ * session-shaped object (source, link, ...).
  */
 export async function addPending(env, userId, chatId, item, ctx) {
   const { stage, ...clean } = item;
   const key = `${pendingPrefix(userId)}${stamp()}:${rand()}`;
-  await env.STATE.put(key, JSON.stringify({ ...clean, chatId }), { expirationTtl: PENDING_TTL });
+  const value = { ...clean, chatId };
+  await env.STATE.put(key, JSON.stringify(value), { expirationTtl: PENDING_TTL });
   await setFlag(env);
 
   const n = (await listPending(env, userId)).length;
   const ackId = await sendMessageGetId(env, chatId, ackText(n), ackKeyboard(n));
-
-  // Retire the previous ack of this batch so only the newest one has buttons.
-  const lastKey = `batchmsg:${userId}`;
-  const prev = await env.STATE.get(lastKey);
-  if (prev && ackId) {
-    await editMessageText(env, chatId, Number(prev), "📥 به دسته اضافه شد.", NO_KB);
+  if (ackId) {
+    // Remember the ack so it can be edited when this item starts.
+    await env.STATE.put(key, JSON.stringify({ ...value, ackId }), { expirationTtl: PENDING_TTL });
   }
-  if (ackId) await env.STATE.put(lastKey, String(ackId), { expirationTtl: PENDING_TTL });
 
-  const timer = autoStart(env, userId, chatId, key, ackId, ctx);
+  const timer = autoStart(env, userId, chatId, key, ctx);
   if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(timer);
   else await timer;
 }
 
-async function autoStart(env, userId, chatId, myKey, ackId, ctx) {
+const tsOf = (key) => Number(key.split(":")[2]);
+
+async function autoStart(env, userId, chatId, myKey, ctx) {
   await sleep(AUTO_START_SECONDS * 1000);
   const keys = await listPending(env, userId);
-  if (!keys.length) return; // already started or cancelled
-  // A newer arrival owns the (reset) timer — let it start the batch.
-  if (keys[keys.length - 1] !== myKey) return;
-  await startPending(env, userId, chatId, ctx, ackId);
+  if (!keys.includes(myKey)) return; // already started or cancelled
+  // Start this file plus any that arrived at (almost) the same moment, so a
+  // burst of simultaneous files is dispatched together under the parallel cap.
+  // Files that arrived later keep their own timers.
+  const cutoff = Date.now() - AUTO_START_SECONDS * 1000 + BURST_WINDOW_MS;
+  const due = keys.filter((k) => tsOf(k) <= cutoff || k === myKey);
+  await startPending(env, userId, chatId, ctx, due);
 }
 
-/** Claims every pending item of the user and starts/queues them. */
-async function startPending(env, userId, chatId, ctx, ackId) {
-  const keys = await listPending(env, userId);
+/** Claims the given pending keys (default: all) and starts/queues them. */
+async function startPending(env, userId, chatId, ctx, onlyKeys) {
+  const keys = onlyKeys || (await listPending(env, userId));
   const raws = await Promise.all(keys.map((k) => env.STATE.get(k)));
   await Promise.all(keys.map((k) => env.STATE.delete(k)));
 
@@ -116,14 +120,16 @@ async function startPending(env, userId, chatId, ctx, ackId) {
   }
   if (!items.length) return;
 
-  if (ackId) {
-    await editMessageText(env, chatId, ackId, `🚀 ${items.length} مورد در حال ارسال...`, NO_KB);
-  }
+  await Promise.all(
+    items
+      .filter((it) => it.ackId)
+      .map((it) => editMessageText(env, chatId, it.ackId, "🚀 در حال ارسال...", NO_KB))
+  );
   await dispatchItems(env, userId, chatId, items, ctx);
 }
 
 function toSession(item) {
-  const { chatId, ...rest } = item;
+  const { chatId, ackId, ...rest } = item;
   return { rename: false, customName: null, zip: false, storage: "external", stage: "confirmed", ...rest };
 }
 
@@ -196,7 +202,7 @@ export async function handleBatchCallback(env, callback, userId, chatId, message
       await answerCallbackQuery(env, callback.id, "این مورد دیگه موجود نیست", true);
       return;
     }
-    const { chatId: _ignored, ...item } = JSON.parse(raw);
+    const { chatId: _ignored, ackId: _ack, ...item } = JSON.parse(raw);
     const session = await createSession(env, userId, { ...item, stage: "menu" });
     await answerCallbackQuery(env, callback.id);
     await editMessageText(env, chatId, messageId, jobOptionsSummaryText(session), jobOptionsKeyboard(session));
@@ -205,7 +211,8 @@ export async function handleBatchCallback(env, callback, userId, chatId, message
 
   // batch_start
   await answerCallbackQuery(env, callback.id);
-  const work = startPending(env, userId, chatId, ctx, messageId);
+  await editMessageText(env, chatId, messageId, "🚀 در حال ارسال...", NO_KB);
+  const work = startPending(env, userId, chatId, ctx);
   if (ctx && typeof ctx.waitUntil === "function") ctx.waitUntil(work);
   else await work;
 }
@@ -234,7 +241,7 @@ export async function runScheduled(env, ctx) {
     } catch {
       // ignore
     }
-    if (chatId) await startPending(env, Number(uid), chatId, ctx, null);
+    if (chatId) await startPending(env, Number(uid), chatId, ctx);
   }
 
   // 2. queue
