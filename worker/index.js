@@ -41,7 +41,7 @@ import { addHistoryEntry, purgeHistoryByStorage } from "./state/history.js";
 import { isAdmin, recordUsage, listUsers } from "./state/users.js";
 import { detectStorage, STORAGE_GITHUB, STORAGE_ARVAN } from "./storage/detect.js";
 import { handleDownload, handleAppSign } from "./download.js";
-import { runScheduled, drainQueue } from "./telegram/batch.js";
+import { runScheduled, onJobFinished } from "./telegram/batch.js";
 
 export default {
   // Cron (every minute, see wrangler.toml): starts queued jobs as capacity frees up
@@ -163,10 +163,11 @@ async function handleHistoryAdd(request, env, ctx) {
       }
     }
 
-    // A job just finished: start the next queued item right away instead of
-    // waiting for the minute cron.
+    // A job just finished: start the next queued item right away (instead of
+    // waiting for the minute cron) and, when the whole batch is done, send
+    // one combined "copy all links" message.
     if (ctx && typeof ctx.waitUntil === "function") {
-      ctx.waitUntil(drainQueue(env, ctx, { finishing: 1 }).catch((e) => console.error("drainQueue error:", e)));
+      ctx.waitUntil(onJobFinished(env, ctx, userId, fileName, link).catch((e) => console.error("onJobFinished error:", e)));
     }
 
     return new Response("OK", { status: 200 });
