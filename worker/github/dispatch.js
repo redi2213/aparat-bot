@@ -65,6 +65,38 @@ export async function findRunIdAfterDispatch(env, eventType, previousRunId) {
   return pollForNewRun(env, workflowFile, previousRunId);
 }
 
+// Run ids already handed to a job in this isolate, so jobs dispatched at the
+// same moment never end up tracking the same run.
+const claimedRuns = new Set();
+
+/**
+ * Like findRunIdAfterDispatch, but safe for several jobs dispatched in
+ * parallel: looks at the 10 newest runs, ignores runs that were already
+ * claimed, and claims the oldest new one. With parallel dispatches the
+ * pairing job <-> run is best-effort (each job gets a distinct run, but the
+ * order isn't guaranteed).
+ */
+export async function findNewRunId(env, eventType, previousRunId, attempts = 8, delayMs = 1000) {
+  const workflowFile = WORKFLOW_FILES[eventType];
+  if (!workflowFile) return null;
+  for (let i = 0; i < attempts; i++) {
+    await sleep(delayMs);
+    const data = await fetchRunsList(env, workflowFile, 10);
+    const runs = (data && data.workflow_runs) || [];
+    const fresh = runs
+      .map((r) => r.id)
+      .filter((id) => (!previousRunId || id > previousRunId) && !claimedRuns.has(id))
+      .sort((a, b) => a - b);
+    if (fresh.length) {
+      const id = fresh[0];
+      claimedRuns.add(id);
+      if (claimedRuns.size > 200) claimedRuns.delete(claimedRuns.values().next().value);
+      return id;
+    }
+  }
+  return null;
+}
+
 export async function getLatestRunId(env, eventType) {
   const workflowFile = WORKFLOW_FILES[eventType];
   if (!workflowFile) return null;
@@ -87,8 +119,8 @@ async function pollForNewRun(env, workflowFile, previousRunId, attempts = 6, del
   return null;
 }
 
-async function fetchRunsList(env, workflowFile) {
-  const url = `https://api.github.com/repos/${REPO}/actions/workflows/${workflowFile}/runs?per_page=1`;
+async function fetchRunsList(env, workflowFile, perPage = 1) {
+  const url = `https://api.github.com/repos/${REPO}/actions/workflows/${workflowFile}/runs?per_page=${perPage}`;
   const response = await fetch(url, {
     headers: {
       Authorization: `token ${env.GH_TOKEN}`,
