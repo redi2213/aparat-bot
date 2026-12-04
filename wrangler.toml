@@ -23,3 +23,7 @@ compatibility_date = "2024-01-01"
 [[kv_namespaces]]
 binding = "STATE"
 id = "555388e275ae4d1fab9461e02a0e4a7a"
+
+# Every minute: start queued downloads when a slot frees up (batch.js).
+[triggers]
+crons = ["* * * * *"]

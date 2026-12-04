@@ -22,6 +22,7 @@
 // cancel).
 
 import { sendMessage, sendMessageGetId, editMessageText, answerCallbackQuery } from "./client.js";
+import { addPending, handleBatchCallback } from "./batch.js";
 import { detectForward, detectMedia, mediaLabelFa, sourceLabelFa } from "./forward.js";
 import { isDirectUrl, maxAllowedBytes, probeDirectUrl } from "./directUrl.js";
 import { dispatchGithubEvent, getLatestRunId, findRunIdAfterDispatch, cancelWorkflowRun } from "../github/dispatch.js";
@@ -145,7 +146,7 @@ export async function handleMessage(message, env, ctx) {
   // forwarded message might carry media with no text/caption at all.
   const forward = detectForward(message);
   if (forward.isForwarded) {
-    await handleForwardedMessage(message, forward, env, userId, chatId);
+    await handleForwardedMessage(message, forward, env, userId, chatId, ctx);
     return;
   }
 
@@ -155,19 +156,19 @@ export async function handleMessage(message, env, ctx) {
   }
 
   if (text.includes("t.me/")) {
-    await handleTelegramLink(text, env, userId, chatId);
+    await handleTelegramLink(text, env, userId, chatId, ctx);
     return;
   }
 
   if (isDirectUrl(text)) {
-    await handleDirectUrlLink(text, env, userId, chatId);
+    await handleDirectUrlLink(text, env, userId, chatId, ctx);
     return;
   }
 
   await sendMessage(env, chatId, "❓ متوجه نشدم. از /menu برای راهنما استفاده کنید.", backToMenuKeyboard());
 }
 
-async function handleTelegramLink(link, env, userId, chatId) {
+async function handleTelegramLink(link, env, userId, chatId, ctx) {
   if (!TELEGRAM_LINK_RE.test(link)) {
     await sendMessage(
       env,
@@ -178,11 +179,10 @@ async function handleTelegramLink(link, env, userId, chatId) {
     return;
   }
 
-  const session = await createSession(env, userId, { source: "telegram", link, stage: "menu" });
-  await sendMessage(env, chatId, jobOptionsSummaryText(session), jobOptionsKeyboard(session));
+  await addPending(env, userId, chatId, { source: "telegram", link }, ctx);
 }
 
-async function handleDirectUrlLink(link, env, userId, chatId) {
+async function handleDirectUrlLink(link, env, userId, chatId, ctx) {
   const admin = isAdmin(userId, env);
   const cap = maxAllowedBytes(admin);
 
@@ -203,14 +203,13 @@ async function handleDirectUrlLink(link, env, userId, chatId) {
     return;
   }
 
-  const session = await createSession(env, userId, {
-    source: "direct_url",
-    link,
-    stage: "menu",
-    knownSize: probe.size,
-    detectedName: probe.fileName,
-  });
-  await sendMessage(env, chatId, jobOptionsSummaryText(session), jobOptionsKeyboard(session));
+  await addPending(
+    env,
+    userId,
+    chatId,
+    { source: "direct_url", link, knownSize: probe.size, detectedName: probe.fileName },
+    ctx
+  );
 }
 
 /**
@@ -230,7 +229,7 @@ async function handleDirectUrlLink(link, env, userId, chatId) {
  * personal-account session (TDL_SESSION), which doesn't share this bot's
  * chat/message id numbering — see the Action script for the full story.
  */
-async function handleForwardedMessage(message, forward, env, userId, chatId) {
+async function handleForwardedMessage(message, forward, env, userId, chatId, ctx) {
   const media = detectMedia(message);
 
   const sourceLine = forward.sourceName
@@ -261,8 +260,7 @@ async function handleForwardedMessage(message, forward, env, userId, chatId) {
         `🔗 لینک شناسایی شد.`
     );
 
-    const session = await createSession(env, userId, { ...sessionBase, link: forward.publicLink });
-    await sendMessage(env, chatId, jobOptionsSummaryText(session), jobOptionsKeyboard(session));
+    await addPending(env, userId, chatId, { ...sessionBase, link: forward.publicLink }, ctx);
     return;
   }
 
@@ -277,13 +275,18 @@ async function handleForwardedMessage(message, forward, env, userId, chatId) {
       `🔗 لینک عمومی نداشت، ولی از همین پیام مستقیم دانلود می‌شه.`
   );
 
-  const session = await createSession(env, userId, {
-    ...sessionBase,
-    link: "", // no message link — the Action uses privateChatId/messageId instead
-    privateChatId: chatId,
-    privateMessageId: message.message_id,
-  });
-  await sendMessage(env, chatId, jobOptionsSummaryText(session), jobOptionsKeyboard(session));
+  await addPending(
+    env,
+    userId,
+    chatId,
+    {
+      ...sessionBase,
+      link: "", // no message link — the Action uses privateChatId/messageId instead
+      privateChatId: chatId,
+      privateMessageId: message.message_id,
+    },
+    ctx
+  );
 }
 
 async function handleCustomNameReply(env, userId, chatId, name, session) {
@@ -643,6 +646,11 @@ export async function handleCallback(callback, env, ctx) {
 
   if (data.startsWith("storage_fail_")) {
     await handleStorageFailureChoice(env, callback, userId, chatId, messageId, data, ctx);
+    return;
+  }
+
+  if (data.startsWith("batch_")) {
+    await handleBatchCallback(env, callback, userId, chatId, messageId, data, ctx);
     return;
   }
 
@@ -1262,7 +1270,7 @@ async function resolveStorageCredentials(env, userId, isAdminUser, providerId) {
  * cancel click that arrives in that brief window is handled gracefully
  * (see handleCancelJob) rather than by making the user wait here.
  */
-async function startJob(env, userId, chatId, messageId, session, ctx) {
+export async function startJob(env, userId, chatId, messageId, session, ctx, opts = {}) {
   const eventType = session.source === "direct_url" ? "direct_url_download" : "telegram_download";
   const options = { zip: session.zip, customName: session.customName };
   const admin = isAdmin(userId, env);
@@ -1281,7 +1289,7 @@ async function startJob(env, userId, chatId, messageId, session, ctx) {
         `❌ کلید ${provider.label} تنظیم نشده (نه شخصی، نه ادمین). از تنظیمات کلید ثبت کنید یا محل ذخیره رو به خارجی تغییر بدید.`,
         backToMenuKeyboard()
       );
-      await clearSession(env, userId);
+      if (!opts.keepSession) await clearSession(env, userId);
       return;
     }
 
@@ -1334,7 +1342,7 @@ async function startJob(env, userId, chatId, messageId, session, ctx) {
 
   const ok = await dispatchGithubEvent(env, eventType, clientPayload);
 
-  await clearSession(env, userId);
+  if (!opts.keepSession) await clearSession(env, userId);
 
   if (!ok) {
     await sendMessage(env, chatId, "❌ خطا در ارسال درخواست به گیت‌هاب", backToMenuKeyboard());
@@ -1365,14 +1373,14 @@ async function startJob(env, userId, chatId, messageId, session, ctx) {
     if (runId) {
       // Only record it if the job wasn't already cancelled/replaced while
       // we were looking (e.g. user cancelled, or started a second job).
-      const current = await getActiveJob(env, userId);
+      const current = await getActiveJob(env, userId, progressMessageId);
       if (current && current.messageId === progressMessageId) {
-        await updateActiveJob(env, userId, { runId });
+        await updateActiveJob(env, userId, { runId }, progressMessageId);
       }
     }
   };
 
-  if (ctx && typeof ctx.waitUntil === "function") {
+  if (!opts.awaitLocate && ctx && typeof ctx.waitUntil === "function") {
     ctx.waitUntil(locateRun());
   } else {
     // Fallback for contexts without waitUntil (e.g. local testing) — just
@@ -1391,7 +1399,7 @@ async function startJob(env, userId, chatId, messageId, session, ctx) {
  *   3. Run id known -> cancel it on GitHub and confirm to the user.
  */
 async function handleCancelJob(env, callback, userId, chatId, messageId, ctx) {
-  const job = await getActiveJob(env, userId);
+  const job = await getActiveJob(env, userId, messageId);
 
   if (!job) {
     await answerCallbackQuery(env, callback.id, "❌ کار فعالی برای لغو پیدا نشد", true);
@@ -1407,7 +1415,7 @@ async function handleCancelJob(env, callback, userId, chatId, messageId, ctx) {
     // between startJob's waitUntil kicking off and this click arriving.
     runId = await getLatestRunId(env, job.eventType);
     if (runId) {
-      await updateActiveJob(env, userId, { runId });
+      await updateActiveJob(env, userId, { runId }, messageId);
     }
   }
 
@@ -1423,7 +1431,7 @@ async function handleCancelJob(env, callback, userId, chatId, messageId, ctx) {
   }
 
   const cancelled = await cancelWorkflowRun(env, runId);
-  await clearActiveJob(env, userId);
+  await clearActiveJob(env, userId, messageId);
 
   await editMessageText(
     env,
@@ -1454,7 +1462,7 @@ async function handleCancelJob(env, callback, userId, chatId, messageId, ctx) {
  * today.
  */
 async function handleStorageFailureChoice(env, callback, userId, chatId, messageId, data, ctx) {
-  const job = await getActiveJob(env, userId);
+  const job = await getActiveJob(env, userId, messageId);
 
   if (!job || !job.retryPayload) {
     await answerCallbackQuery(env, callback.id, "❌ اطلاعات این کار دیگه در دسترس نیست، دوباره از اول امتحان کنید.", true);
@@ -1463,7 +1471,7 @@ async function handleStorageFailureChoice(env, callback, userId, chatId, message
   }
 
   if (data === "storage_fail_cancel") {
-    await clearActiveJob(env, userId);
+    await clearActiveJob(env, userId, messageId);
     await answerCallbackQuery(env, callback.id);
     await editMessageText(env, chatId, messageId, "❌ لغو شد.", backToMenuKeyboard());
     return;
@@ -1485,7 +1493,7 @@ async function handleStorageFailureChoice(env, callback, userId, chatId, message
 
   if (!ok) {
     await editMessageText(env, chatId, messageId, "❌ خطا در ارسال دوباره‌ی درخواست به گیت‌هاب", backToMenuKeyboard());
-    await clearActiveJob(env, userId);
+    await clearActiveJob(env, userId, messageId);
     return;
   }
 
@@ -1503,9 +1511,9 @@ async function handleStorageFailureChoice(env, callback, userId, chatId, message
   const locateRun = async () => {
     const runId = await findRunIdAfterDispatch(env, eventType, previousRunId);
     if (runId) {
-      const current = await getActiveJob(env, userId);
+      const current = await getActiveJob(env, userId, messageId);
       if (current && current.messageId === messageId) {
-        await updateActiveJob(env, userId, { runId });
+        await updateActiveJob(env, userId, { runId }, messageId);
       }
     }
   };

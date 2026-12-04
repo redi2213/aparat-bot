@@ -41,8 +41,15 @@ import { addHistoryEntry, purgeHistoryByStorage } from "./state/history.js";
 import { isAdmin, recordUsage, listUsers } from "./state/users.js";
 import { detectStorage, STORAGE_GITHUB, STORAGE_ARVAN } from "./storage/detect.js";
 import { handleDownload, handleAppSign } from "./download.js";
+import { runScheduled } from "./telegram/batch.js";
 
 export default {
+  // Cron (every minute, see wrangler.toml): starts queued jobs as capacity frees up
+  // and flushes pending batches whose auto-start timer was lost.
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(runScheduled(env, ctx));
+  },
+
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 

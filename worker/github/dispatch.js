@@ -101,6 +101,35 @@ async function fetchRunsList(env, workflowFile) {
 }
 
 /**
+ * How many runs of the two download workflows are currently queued or in
+ * progress on GitHub. Used to cap parallel jobs (see telegram/batch.js);
+ * counting runs on GitHub's side avoids needing a "job finished" callback.
+ */
+export async function countActiveRuns(env) {
+  let total = 0;
+  for (const file of Object.values(WORKFLOW_FILES)) {
+    for (const status of ["in_progress", "queued"]) {
+      const url = `https://api.github.com/repos/${REPO}/actions/workflows/${file}/runs?status=${status}&per_page=1`;
+      try {
+        const response = await fetch(url, {
+          headers: {
+            Authorization: `token ${env.GH_TOKEN}`,
+            Accept: "application/vnd.github.v3+json",
+            "User-Agent": "aparat-bot-webhook",
+          },
+        });
+        if (!response.ok) continue;
+        const data = await response.json();
+        total += (data && data.total_count) || 0;
+      } catch {
+        // best-effort: treat a failed lookup as "nothing running"
+      }
+    }
+  }
+  return total;
+}
+
+/**
  * Cancels a workflow run. Returns true if GitHub accepted the cancel
  * request (202) — actual cancellation still takes a few seconds on
  * GitHub's side, this just confirms the request was accepted.

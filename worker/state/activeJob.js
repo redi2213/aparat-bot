@@ -14,24 +14,15 @@
 
 const ACTIVE_JOB_TTL_SECONDS = 7200;
 
-function key(userId) {
-  return `active_job:${userId}`;
+// One record per progress message (so several jobs of the same user can run
+// at once and each progress message's cancel/retry buttons find their own
+// job), plus a "latest job" record under the old per-user key for callers
+// that don't know the message id.
+function key(userId, messageId) {
+  return messageId ? `active_job:${userId}:${messageId}` : `active_job:${userId}`;
 }
 
-/**
- * @typedef {Object} ActiveJob
- * @property {"telegram_download"|"direct_url_download"} eventType
- * @property {number|null} runId   - filled in once dispatchAndTrackRun locates it; null while still searching
- * @property {number} messageId    - the progress message, so cancel can edit it
- * @property {number} startedAt    - epoch ms, for showing "still looking for run" grace period
- */
-
-export async function setActiveJob(env, userId, job) {
-  await env.STATE.put(key(userId), JSON.stringify(job), { expirationTtl: ACTIVE_JOB_TTL_SECONDS });
-}
-
-export async function getActiveJob(env, userId) {
-  const raw = await env.STATE.get(key(userId));
+function parse(raw) {
   if (!raw) return null;
   try {
     return JSON.parse(raw);
@@ -40,14 +31,46 @@ export async function getActiveJob(env, userId) {
   }
 }
 
-export async function updateActiveJob(env, userId, patch) {
-  const current = await getActiveJob(env, userId);
+/**
+ * @typedef {Object} ActiveJob
+ * @property {"telegram_download"|"direct_url_download"} eventType
+ * @property {number|null} runId   - filled in once the run is located; null while still searching
+ * @property {number} messageId    - the progress message, so cancel can edit it
+ * @property {number} startedAt    - epoch ms
+ */
+
+export async function setActiveJob(env, userId, job) {
+  const value = JSON.stringify(job);
+  const opts = { expirationTtl: ACTIVE_JOB_TTL_SECONDS };
+  if (job.messageId) await env.STATE.put(key(userId, job.messageId), value, opts);
+  await env.STATE.put(key(userId), value, opts);
+}
+
+export async function getActiveJob(env, userId, messageId) {
+  if (messageId) {
+    const own = parse(await env.STATE.get(key(userId, messageId)));
+    if (own) return own;
+    // Fall back to the "latest job" record only if it is this very message's job.
+    const latest = parse(await env.STATE.get(key(userId)));
+    return latest && latest.messageId === messageId ? latest : null;
+  }
+  return parse(await env.STATE.get(key(userId)));
+}
+
+export async function updateActiveJob(env, userId, patch, messageId) {
+  const current = await getActiveJob(env, userId, messageId);
   if (!current) return null;
   const next = { ...current, ...patch };
-  await env.STATE.put(key(userId), JSON.stringify(next), { expirationTtl: ACTIVE_JOB_TTL_SECONDS });
+  const value = JSON.stringify(next);
+  const opts = { expirationTtl: ACTIVE_JOB_TTL_SECONDS };
+  if (next.messageId) await env.STATE.put(key(userId, next.messageId), value, opts);
+  const latest = parse(await env.STATE.get(key(userId)));
+  if (latest && latest.messageId === next.messageId) await env.STATE.put(key(userId), value, opts);
   return next;
 }
 
-export async function clearActiveJob(env, userId) {
-  await env.STATE.delete(key(userId));
+export async function clearActiveJob(env, userId, messageId) {
+  if (messageId) await env.STATE.delete(key(userId, messageId));
+  const latest = parse(await env.STATE.get(key(userId)));
+  if (!messageId || (latest && latest.messageId === messageId)) await env.STATE.delete(key(userId));
 }
