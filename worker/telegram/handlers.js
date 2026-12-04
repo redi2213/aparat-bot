@@ -25,7 +25,7 @@ import { sendMessage, sendMessageGetId, editMessageText, answerCallbackQuery } f
 import { addPending, handleBatchCallback, handleAutoStartCallback, handleAutoStartReply } from "./batch.js";
 import { detectForward, detectMedia, mediaLabelFa, sourceLabelFa } from "./forward.js";
 import { isDirectUrl, maxAllowedBytes, probeDirectUrl } from "./directUrl.js";
-import { dispatchGithubEvent, getLatestRunId, findRunIdAfterDispatch, cancelWorkflowRun } from "../github/dispatch.js";
+import { dispatchGithubEvent, getLatestRunId, findRunIdAfterDispatch, findNewRunId, cancelWorkflowRun } from "../github/dispatch.js";
 import { createSession, getSession, updateSession, clearSession } from "../state/session.js";
 import { setActiveJob, getActiveJob, updateActiveJob, clearActiveJob } from "../state/activeJob.js";
 import {
@@ -1383,7 +1383,7 @@ export async function startJob(env, userId, chatId, messageId, session, ctx, opt
   });
 
   const locateRun = async () => {
-    const runId = await findRunIdAfterDispatch(env, eventType, previousRunId);
+    const runId = await findNewRunId(env, eventType, previousRunId);
     if (runId) {
       // Only record it if the job wasn't already cancelled/replaced while
       // we were looking (e.g. user cancelled, or started a second job).
