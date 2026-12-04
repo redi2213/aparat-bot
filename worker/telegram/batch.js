@@ -30,6 +30,9 @@ export const MAX_PARALLEL = 3;
 const PENDING_TTL = 3600;
 const QUEUE_TTL = 6 * 3600;
 const FLAG_KEY = "work:flag";
+const LAST_DISPATCH_KEY = "work:lastdispatch";
+const IDLE_GRACE_MS = 30000; // a just-dispatched run may not show up as active yet
+const DONE_CHUNK_CHARS = 3000;
 const BURST_WINDOW_MS = 1500;
 const NO_KB = { inline_keyboard: [] };
 
@@ -38,6 +41,7 @@ const stamp = () => String(Date.now()).padStart(13, "0");
 const rand = () => Math.random().toString(36).slice(2, 8);
 
 const pendingPrefix = (userId) => `pending:${userId}:`;
+const donePrefix = (userId) => `done:${userId}:`;
 
 async function setFlag(env) {
   await env.STATE.put(FLAG_KEY, "1", { expirationTtl: QUEUE_TTL });
@@ -150,6 +154,7 @@ async function enqueue(env, userId, chatId, session) {
 
 async function startSafe(env, userId, chatId, session, ctx) {
   try {
+    await env.STATE.put(LAST_DISPATCH_KEY, String(Date.now()), { expirationTtl: 600 });
     await startJob(env, userId, chatId, null, session, ctx, { keepSession: true });
   } catch (err) {
     console.error("startJob failed:", err);
@@ -246,9 +251,9 @@ export async function handleBatchCallback(env, callback, userId, chatId, message
  */
 export async function drainQueue(env, ctx, { finishing = 0 } = {}) {
   const q = await env.STATE.list({ prefix: "q:", limit: 50 });
-  if (!q.keys.length) return;
+  if (!q.keys.length) return 0;
   const free = MAX_PARALLEL - Math.max(0, (await countActiveRuns(env)) - finishing);
-  if (free <= 0) return;
+  if (free <= 0) return 0;
 
   const jobs = [];
   for (const { name } of q.keys) {
@@ -263,6 +268,81 @@ export async function drainQueue(env, ctx, { finishing = 0 } = {}) {
     }
   }
   await Promise.all(jobs.map((job) => startSafe(env, job.userId, job.chatId, job.session, ctx)));
+  return jobs.length;
+}
+
+const escapeHtml = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+/**
+ * A job finished successfully (called from /internal/history-add): remember
+ * its link for the combined "copy all links" message, start the next queued
+ * item, and - when nothing else is running - send the combined message.
+ */
+export async function onJobFinished(env, ctx, userId, fileName, link) {
+  if (link) {
+    const key = `${donePrefix(userId)}${stamp()}:${rand()}`;
+    await env.STATE.put(key, JSON.stringify({ name: fileName || null, link }), { expirationTtl: PENDING_TTL });
+    await setFlag(env);
+  }
+  const started = await drainQueue(env, ctx, { finishing: 1 });
+  if (!started) await flushDone(env, userId, { finishing: 1 });
+}
+
+/**
+ * Sends ONE message with all links finished since the last flush (only when
+ * there are 2+), once nothing is running/queued/pending any more. The links
+ * sit in a <pre> block (one tap copies the whole block); a copy button is
+ * added too when they fit Telegram's 256-char copy_text limit.
+ */
+export async function flushDone(env, userId, { finishing = 0 } = {}) {
+  const res = await env.STATE.list({ prefix: donePrefix(userId) });
+  const keys = res.keys.map((k) => k.name).sort();
+  if (!keys.length) return;
+
+  if ((await env.STATE.list({ prefix: "q:", limit: 1 })).keys.length) return;
+  if ((await env.STATE.list({ prefix: pendingPrefix(userId), limit: 1 })).keys.length) return;
+  const last = Number(await env.STATE.get(LAST_DISPATCH_KEY)) || 0;
+  if (Date.now() - last < IDLE_GRACE_MS) return;
+  if (Math.max(0, (await countActiveRuns(env)) - finishing) > 0) return;
+
+  const raws = await Promise.all(keys.map((k) => env.STATE.get(k)));
+  await Promise.all(keys.map((k) => env.STATE.delete(k)));
+  const items = [];
+  for (const raw of raws) {
+    if (!raw) continue;
+    try {
+      items.push(JSON.parse(raw));
+    } catch {
+      // skip corrupt entry
+    }
+  }
+  if (items.length < 2) return;
+
+  const chunks = [];
+  let cur = [];
+  let len = 0;
+  for (const it of items) {
+    if (cur.length && len + it.link.length > DONE_CHUNK_CHARS) {
+      chunks.push(cur);
+      cur = [];
+      len = 0;
+    }
+    cur.push(it);
+    len += it.link.length + 1;
+  }
+  if (cur.length) chunks.push(cur);
+
+  for (let i = 0; i < chunks.length; i++) {
+    const part = chunks[i];
+    const joined = part.map((it) => it.link).join("\n");
+    const head = `✅ ${items.length} فایل آماده شد` + (chunks.length > 1 ? ` (بخش ${i + 1}/${chunks.length})` : "");
+    const text = `${head}\n\n<pre>${escapeHtml(joined)}</pre>`;
+    const markup =
+      joined.length <= 256
+        ? { inline_keyboard: [[{ text: "📋 کپی همه لینک‌ها", copy_text: { text: joined } }]] }
+        : undefined;
+    await sendMessage(env, Number(userId), text, markup, "HTML");
+  }
 }
 
 /**
@@ -298,10 +378,16 @@ export async function runScheduled(env, ctx) {
   // 2. queue
   await drainQueue(env, ctx);
 
+  // 2b. combined link messages whose batch is finished (failed/cancelled jobs, missed hook)
+  const doneList = await env.STATE.list({ prefix: "done:" });
+  const doneUsers = new Set(doneList.keys.map((k) => k.name.split(":")[1]));
+  for (const uid of doneUsers) await flushDone(env, uid);
+
   // 3. nothing left to watch -> stop the cron from doing list calls
   const restQ = await env.STATE.list({ prefix: "q:", limit: 1 });
   const restP = await env.STATE.list({ prefix: "pending:", limit: 1 });
-  if (!restQ.keys.length && !restP.keys.length) await env.STATE.delete(FLAG_KEY);
+  const restD = await env.STATE.list({ prefix: "done:", limit: 1 });
+  if (!restQ.keys.length && !restP.keys.length && !restD.keys.length) await env.STATE.delete(FLAG_KEY);
 }
 
 // ---------------------------------------------------------------------------
