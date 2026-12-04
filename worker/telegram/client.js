@@ -24,9 +24,10 @@ async function callTelegram(env, method, body) {
   return { ok: res.ok && data && data.ok, data };
 }
 
-export async function sendMessage(env, chatId, text, replyMarkup) {
+export async function sendMessage(env, chatId, text, replyMarkup, parseMode) {
   const body = { chat_id: chatId, text };
   if (replyMarkup) body.reply_markup = replyMarkup;
+  if (parseMode) body.parse_mode = parseMode;
   return callTelegram(env, "sendMessage", body);
 }
 
