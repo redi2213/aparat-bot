@@ -29,6 +29,8 @@ import sys
 import time
 import zipfile
 
+import requests
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "common"))
 from notify import (  # noqa: E402
     notify_started,
@@ -237,6 +239,51 @@ def _run_url_download():
     return _run_tdl_download_with_progress(cmd, log_path)
 
 
+SESSION_FILE = os.path.expanduser("~/bot-session/session.enc")
+MAX_FLOOD_WAIT = 3600  # seconds
+
+
+def _crypt_session(data, decrypt=False):
+    """Encrypt/decrypt the bot session (the repo is public, so the Actions
+    cache must never hold it in plain text). Key: TELEGRAM_TOKEN."""
+    cmd = ["openssl", "enc", "-aes-256-cbc", "-pbkdf2", "-a", "-A",
+           "-pass", "env:TELEGRAM_TOKEN"]
+    if decrypt:
+        cmd.append("-d")
+    return subprocess.run(cmd, input=data, capture_output=True, check=True).stdout
+
+
+def _load_session():
+    try:
+        with open(SESSION_FILE, "rb") as f:
+            return _crypt_session(f.read(), decrypt=True).decode()
+    except (OSError, subprocess.CalledProcessError, UnicodeDecodeError):
+        return None
+
+
+def _save_session(session_string):
+    os.makedirs(os.path.dirname(SESSION_FILE), exist_ok=True)
+    with open(SESSION_FILE, "wb") as f:
+        f.write(_crypt_session(session_string.encode()))
+    output = os.getenv("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a") as f:
+            f.write("new_session=true\n")
+
+
+def _send_text(text):
+    if not CHAT_ID:
+        return
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage",
+            json={"chat_id": CHAT_ID, "text": text},
+            timeout=20,
+        )
+    except requests.RequestException:
+        pass
+
+
 def _run_bot_mtproto_download():
     """
     The fallback path for forwards with no public link (from a user, a
@@ -305,30 +352,63 @@ def _run_bot_mtproto_download():
 
     async def _do_download():
         from pyrogram import Client  # Kurigram ships as the `pyrogram` package
+        from pyrogram.errors import Unauthorized
 
+        # Reuse the saved session: logging in with the bot token on every
+        # run gets the bot rate-limited (FLOOD_WAIT).
+        session = _load_session()
+        kwargs = {"session_string": session} if session else {"bot_token": TELEGRAM_TOKEN}
         app = Client(
             "bot_dl",
             api_id=int(TELEGRAM_API_ID),
             api_hash=TELEGRAM_API_HASH,
-            bot_token=TELEGRAM_TOKEN,
-            in_memory=True,  # bot-token login needs no persisted session file
+            in_memory=True,
+            **kwargs,
         )
-        async with app:
-            msg = await app.get_messages(chat_id, message_id)
-            if not msg or getattr(msg, "empty", False) or not msg.media:
-                print(f"❌ پیام {message_id} در چت {chat_id} رسانه‌ای نداشت یا در دسترس نبود")
-                return None
-            return await app.download_media(
-                msg,
-                file_name=DOWNLOAD_DIR + os.sep,
-                progress=on_progress,
-            )
+        try:
+            async with app:
+                if not session:
+                    _save_session(await app.export_session_string())
+                msg = await app.get_messages(chat_id, message_id)
+                if not msg or getattr(msg, "empty", False) or not msg.media:
+                    print(f"❌ پیام {message_id} در چت {chat_id} رسانه‌ای نداشت یا در دسترس نبود")
+                    return None
+                return await app.download_media(
+                    msg,
+                    file_name=DOWNLOAD_DIR + os.sep,
+                    progress=on_progress,
+                )
+        except Unauthorized:
+            if not session:
+                raise
+            print("نشست ذخیره‌شده نامعتبر است؛ ورود دوباره...")
+            os.remove(SESSION_FILE)
+            return await _do_download()
+
+    def _download_with_retry():
+        from pyrogram.errors import FloodWait
+
+        for attempt in range(3):
+            try:
+                return asyncio.run(_do_download())
+            except FloodWait as e:
+                wait = int(e.value) + 10
+                if attempt == 2 or wait > MAX_FLOOD_WAIT:
+                    raise
+                print(f"FLOOD_WAIT: {wait} ثانیه صبر و تلاش دوباره")
+                _send_text(
+                    f"⏳ تلگرام موقتاً محدود کرده. حدود {wait // 60 + 1} دقیقه دیگر "
+                    "خودکار دوباره تلاش می‌کنم؛ لازم نیست دوباره بفرستی."
+                )
+                time.sleep(wait)
+                shutil.rmtree(DOWNLOAD_DIR, ignore_errors=True)
+                os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
     if reporter:
         reporter.start()
 
     try:
-        result_path = asyncio.run(_do_download())
+        result_path = _download_with_retry()
     except Exception as e:
         print(f"❌ خطا در دانلود مستقیم MTProto: {e}")
         result_path = None
