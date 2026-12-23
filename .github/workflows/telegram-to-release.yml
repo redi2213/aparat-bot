@@ -19,6 +19,13 @@ jobs:
   download-and-release:
     runs-on: ubuntu-latest
 
+    # Private forwards share one bot MTProto session, which must not be used
+    # by two runners at once: run them one by one. Public links stay parallel.
+    concurrency:
+      group: ${{ (github.event.client_payload.private_chat_id && !github.event.client_payload.telegram_url) && 'bot-mtproto' || format('run-{0}', github.run_id) }}
+      cancel-in-progress: false
+      queue: max
+
     steps:
       - uses: actions/checkout@v4
 
@@ -126,7 +133,16 @@ jobs:
           echo "Storage dir contents after recover:"
           ls -lh "$HOME/tdl-data" || true
 
+      - name: Restore bot session
+        if: ${{ steps.get_data.outputs.telegram_url == '' }}
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/bot-session
+          key: bot-session-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: bot-session-
+
       - name: Download Telegram file (with live progress)
+        id: download
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
@@ -142,6 +158,13 @@ jobs:
           export DOWNLOAD_DIR="$HOME/tg-download/downloads"
           export TDL_STORAGE="type=bolt,path=$HOME/tdl-data"
           python actions/telegram_download/download.py
+
+      - name: Save bot session (encrypted)
+        if: ${{ always() && steps.download.outputs.new_session == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/bot-session
+          key: bot-session-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Find downloaded file
         id: find_file
