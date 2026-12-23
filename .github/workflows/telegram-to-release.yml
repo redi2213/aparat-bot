@@ -219,7 +219,7 @@ jobs:
         id: release_meta
         if: ${{ github.event.client_payload.storage.storage_target != 'internal' }}
         run: |
-          TAG="tg-$(date +%Y%m%d-%H%M%S)"
+          TAG="tg-$(date +%Y%m%d-%H%M%S)-${GITHUB_RUN_ID}"
           echo "TAG=$TAG" >> "$GITHUB_OUTPUT"
           echo "TITLE=Telegram Download $(date '+%Y-%m-%d %H:%M:%S')" >> "$GITHUB_OUTPUT"
 
