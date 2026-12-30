@@ -5,6 +5,8 @@ Really empties the bot's storage:
   - GitHub : deletes every Release whose tag was made by the bot
              (tg-YYYYMMDD-HHMMSS / url-YYYYMMDD-HHMMSS) plus its git tag.
              Other releases in the repo are never touched.
+             In redi2213/yt-downloader only run-<id> releases carrying the
+             bot marker (the bot's YouTube downloads) are deleted.
   - Arvan  : deletes every object in the bucket of the admin's key.
 
 Input comes from the repository_dispatch payload (GITHUB_EVENT_PATH):
@@ -27,6 +29,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "common"))
 from notify import notify  # noqa: E402
 
 BOT_TAG_RE = re.compile(r"^(tg|url)-\d{8}-\d{6}$")
+YT_REPO = "redi2213/yt-downloader"
+YT_TAG_RE = re.compile(r"^run-\d+$")
+BOT_MARKER = "<!--aparat-bot-->"
 DEFAULT_ENDPOINT = "https://s3.ir-thr-at1.arvanstorage.ir"
 DEFAULT_BUCKET = "my-files-telegram"
 
@@ -56,6 +61,34 @@ def empty_github():
         r = subprocess.run(
             ["gh", "release", "delete", tag, "--cleanup-tag", "--yes"],
             capture_output=True, text=True,
+        )
+        if r.returncode == 0:
+            deleted += 1
+        else:
+            failed.append(f"{tag}: {r.stderr.strip()[:120]}")
+    return deleted, failed
+
+
+def empty_youtube():
+    token = os.getenv("YT_GH_TOKEN")
+    if not token:
+        return 0, ["yt-downloader: GH_TOKEN secret is missing"]
+    env = dict(os.environ, GH_TOKEN=token)
+    out = subprocess.run(
+        ["gh", "api", "--paginate", f"repos/{YT_REPO}/releases?per_page=100",
+         "--jq", ".[] | {tag: .tag_name, body: .body}"],
+        capture_output=True, text=True, env=env,
+    )
+    if out.returncode != 0:
+        return 0, [f"yt-downloader: {out.stderr.strip()[:120]}"]
+    releases = [json.loads(line) for line in out.stdout.splitlines() if line.strip()]
+    mine = [r["tag"] for r in releases
+            if YT_TAG_RE.match(r["tag"]) and BOT_MARKER in (r.get("body") or "")]
+    deleted, failed = 0, []
+    for tag in mine:
+        r = subprocess.run(
+            ["gh", "release", "delete", tag, "--repo", YT_REPO, "--cleanup-tag", "--yes"],
+            capture_output=True, text=True, env=env,
         )
         if r.returncode == 0:
             deleted += 1
@@ -147,6 +180,8 @@ def main():
     if do_gh:
         try:
             n, failed = empty_github()
+            yt_n, yt_failed = empty_youtube()
+            n, failed = n + yt_n, failed + yt_failed
             lines.append(f"🌍 GitHub: {n} ریلیز حذف شد." + (f" ({len(failed)} ناموفق)" if failed else ""))
             for f in failed[:5]:
                 lines.append(f"   ❌ {f}")

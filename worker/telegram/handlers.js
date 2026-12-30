@@ -79,6 +79,7 @@ import {
   quotaEditKeyboard,
   quotaEditPromptText,
 } from "./menus.js";
+import { findYoutubeLink, handleYoutubeLink, handleYoutubeCallback } from "../youtube.js";
 
 // Matches both public message links (t.me/username/123) and private
 // group/supergroup/channel message links (t.me/c/chat_id/message_id) —
@@ -145,6 +146,13 @@ export async function handleMessage(message, env, ctx) {
   // Admin quota input (in GB, per the prompt) for a specific user.
   if (isAdmin(userId, env) && existingSession && existingSession.stage === "awaiting_quota_input" && text) {
     await handleQuotaInputReply(env, userId, chatId, text, existingSession);
+    return;
+  }
+
+  // YouTube link (also a forwarded text one): before the forward and direct-URL checks.
+  const youtube = !detectMedia(message).hasMedia && findYoutubeLink(text);
+  if (youtube) {
+    await handleYoutubeLink(env, userId, chatId, youtube);
     return;
   }
 
@@ -468,7 +476,7 @@ async function handleQuotaInputReply(env, adminUserId, chatId, text, session) {
   );
 }
 
-export async function handleCallback(callback, env, ctx) {
+export async function handleCallback(callback, env, ctx, origin) {
   const userId = callback.from.id;
   const chatId = callback.message.chat.id;
   const messageId = callback.message.message_id;
@@ -476,6 +484,11 @@ export async function handleCallback(callback, env, ctx) {
 
   if (!(await isAuthorized(userId, env))) {
     await answerCallbackQuery(env, callback.id, "❌ دسترسی ندارید", true);
+    return;
+  }
+
+  if (data.startsWith("yt:") || data.startsWith("ytc:")) {
+    await handleYoutubeCallback(env, callback, origin);
     return;
   }
 

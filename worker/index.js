@@ -42,12 +42,14 @@ import { isAdmin, recordUsage, listUsers } from "./state/users.js";
 import { detectStorage, STORAGE_GITHUB, STORAGE_ARVAN } from "./storage/detect.js";
 import { handleDownload, handleAppSign } from "./download.js";
 import { runScheduled, onJobFinished } from "./telegram/batch.js";
+import { pollYoutubeJobs } from "./youtube.js";
 
 export default {
   // Cron (every minute, see wrangler.toml): starts queued jobs as capacity frees up
   // and flushes pending batches whose auto-start timer was lost.
   async scheduled(event, env, ctx) {
     ctx.waitUntil(runScheduled(env, ctx));
+    ctx.waitUntil(pollYoutubeJobs(env));
   },
 
   async fetch(request, env, ctx) {
@@ -92,7 +94,7 @@ export default {
       if (update.message) {
         await handleMessage(update.message, env, ctx);
       } else if (update.callback_query) {
-        await handleCallback(update.callback_query, env, ctx);
+        await handleCallback(update.callback_query, env, ctx, url.origin);
       }
     } catch (err) {
       console.error("Handler error:", err);

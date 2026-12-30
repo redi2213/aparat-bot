@@ -19,6 +19,10 @@ export const STORAGE_ARVAN = "arvan";
 // Releases (e.g. files the YT Bridge app made) is never touched.
 export const BOT_TAG_RE = /^(tg|url)-\d{8}-\d{6}$/;
 
+// Written by worker/youtube.js into the description of the yt-downloader releases it asked for.
+export const BOT_MARKER = "<!--aparat-bot-->";
+export const YT_TAG_RE = /^run-\d+$/;
+
 export function detectStorage(entry) {
   if (!entry) return null;
   if (entry.storage === STORAGE_GITHUB || entry.storage === STORAGE_ARVAN) return entry.storage;
@@ -39,10 +43,15 @@ export function storageLabel(storage) {
   return "❔ نامشخص";
 }
 
+/** True for links of the bot's YouTube downloads (release in the yt-downloader repo). */
+export function isYtLink(link) {
+  return /\/dl\/yt-downloader\/[^/?#]+\/[^/?#]+/.test(String(link || ""));
+}
+
 /** Extracts the release tag from a GitHub-stored entry's link, or null. */
 export function parseReleaseTag(link) {
   const s = String(link || "");
-  let m = s.match(/\/dl\/([^/?#]+)\/[^/?#]+/);
+  let m = s.match(/\/dl\/yt-downloader\/([^/?#]+)\/[^/?#]+/) || s.match(/\/dl\/([^/?#]+)\/[^/?#]+/);
   if (!m) m = s.match(/\/releases\/download\/([^/?#]+)\//);
   if (!m) return null;
   try {
