@@ -34,6 +34,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          # For the bot's YouTube releases in yt-downloader (github.token cannot reach that repo).
+          YT_GH_TOKEN: ${{ secrets.GH_TOKEN }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           WORKER_URL: ${{ secrets.WORKER_URL }}
           INTERNAL_SECRET: ${{ secrets.INTERNAL_SECRET }}

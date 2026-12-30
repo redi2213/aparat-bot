@@ -18,12 +18,16 @@ import {
   STORAGE_GITHUB,
   STORAGE_ARVAN,
   BOT_TAG_RE,
+  BOT_MARKER,
+  YT_TAG_RE,
+  isYtLink,
   detectStorage,
   parseReleaseTag,
   parseS3Link,
 } from "./detect.js";
 
 const REPO = "redi2213/aparat-bot";
+const YT_REPO = "redi2213/yt-downloader";
 
 function ghHeaders(env) {
   return {
@@ -33,19 +37,24 @@ function ghHeaders(env) {
   };
 }
 
-async function deleteGithubRelease(env, tag) {
-  if (!BOT_TAG_RE.test(tag)) {
+async function deleteGithubRelease(env, tag, yt) {
+  const repo = yt ? YT_REPO : REPO;
+  if (!(yt ? YT_TAG_RE : BOT_TAG_RE).test(tag)) {
     return { ok: false, detail: `تگ «${tag}» مال این ربات نیست، دست نمی‌زنم.` };
   }
 
-  const rel = await fetch(`https://api.github.com/repos/${REPO}/releases/tags/${encodeURIComponent(tag)}`, {
+  const rel = await fetch(`https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`, {
     headers: ghHeaders(env),
   });
   if (rel.status === 404) return { ok: true, detail: "قبلاً حذف شده بود" };
   if (!rel.ok) return { ok: false, detail: `GitHub ${rel.status}` };
 
-  const { id } = await rel.json();
-  const del = await fetch(`https://api.github.com/repos/${REPO}/releases/${id}`, {
+  const { id, body } = await rel.json();
+  // yt-downloader also holds the app's own downloads: only releases the bot marked may go.
+  if (yt && !String(body || "").includes(BOT_MARKER)) {
+    return { ok: false, detail: `ریلیز «${tag}» را ربات نساخته، دست نمی‌زنم.` };
+  }
+  const del = await fetch(`https://api.github.com/repos/${repo}/releases/${id}`, {
     method: "DELETE",
     headers: ghHeaders(env),
   });
@@ -53,7 +62,7 @@ async function deleteGithubRelease(env, tag) {
 
   // Deleting a release leaves its git tag behind — remove it too so the
   // repo doesn't accumulate dead tags. A failure here is harmless.
-  await fetch(`https://api.github.com/repos/${REPO}/git/refs/tags/${encodeURIComponent(tag)}`, {
+  await fetch(`https://api.github.com/repos/${repo}/git/refs/tags/${encodeURIComponent(tag)}`, {
     method: "DELETE",
     headers: ghHeaders(env),
   }).catch(() => {});
@@ -125,7 +134,7 @@ export async function deleteFromStorage(env, entry, ownerId) {
     if (storage === STORAGE_GITHUB) {
       const tag = parseReleaseTag(entry.link);
       if (!tag) return { ok: false, storage, detail: "تگ ریلیز از لینک پیدا نشد." };
-      const r = await deleteGithubRelease(env, tag);
+      const r = await deleteGithubRelease(env, tag, isYtLink(entry.link));
       return { ok: r.ok, storage, detail: r.detail };
     }
     if (storage === STORAGE_ARVAN) {

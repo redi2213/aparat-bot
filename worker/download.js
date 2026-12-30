@@ -13,13 +13,18 @@
 
 const OWNER = "redi2213";
 const REPO = `${OWNER}/aparat-bot`;
+// Second repo served under /dl/yt-downloader/... (files of the bot's YouTube downloads).
+export const YT_REPO = `${OWNER}/yt-downloader`;
 const UA = "aparat-bot-worker";
 const enc = new TextEncoder();
 
-async function sign(env, tag, name) {
+// aparat-bot links sign "<tag>/<name>" (unchanged, old links keep working);
+// other repos put the repo name inside the signed text.
+async function sign(env, tag, name, repo = REPO) {
+  const message = repo === REPO ? `${tag}/${name}` : `${repo}:${tag}/${name}`;
   const key = await crypto.subtle.importKey(
     "raw", enc.encode(String(env.INTERNAL_SECRET || "")), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  const mac = await crypto.subtle.sign("HMAC", key, enc.encode(`${tag}/${name}`));
+  const mac = await crypto.subtle.sign("HMAC", key, enc.encode(message));
   return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 32);
 }
 
@@ -34,10 +39,28 @@ export async function signedLink(origin, env, tag, name) {
   return `${origin}/dl/${tag}/${encodeURIComponent(name)}?s=${await sign(env, tag, name)}`;
 }
 
+export async function signedYtLink(origin, env, tag, name) {
+  return `${origin}/dl/yt-downloader/${tag}/${encodeURIComponent(name)}?s=${await sign(env, tag, name, YT_REPO)}`;
+}
+
+// The asset URL answers with a redirect to a temporary storage link: follow it by hand so the
+// GitHub token is not sent along.
+export async function fetchAsset(env, assetUrl, { method = "GET", range } = {}) {
+  const first = await fetch(assetUrl, {
+    headers: { Authorization: `token ${env.GH_TOKEN}`, "User-Agent": UA, Accept: "application/octet-stream" },
+    redirect: "manual",
+  });
+  const location = first.headers.get("Location");
+  if (first.status < 300 || first.status >= 400 || !location) return first;
+  return fetch(location, { method, headers: range ? { Range: range } : {} });
+}
+
 export async function handleDownload(request, env) {
   const url = new URL(request.url);
-  const m = url.pathname.match(/^\/dl\/([^/]+)\/(.+)$/);
+  const yt = url.pathname.match(/^\/dl\/yt-downloader\/([^/]+)\/([^/]+)$/);
+  const m = yt || url.pathname.match(/^\/dl\/([^/]+)\/(.+)$/);
   if (!m) return new Response("Not found", { status: 404 });
+  const repo = yt ? YT_REPO : REPO;
   let tag, name;
   try {
     tag = decodeURIComponent(m[1]);
@@ -46,27 +69,21 @@ export async function handleDownload(request, env) {
     return new Response("Bad request", { status: 400 });
   }
   const given = url.searchParams.get("s") || "";
-  if (!env.INTERNAL_SECRET || !safeEqual(given, await sign(env, tag, name))) {
+  if (!env.INTERNAL_SECRET || !safeEqual(given, await sign(env, tag, name, repo))) {
     return new Response("Forbidden", { status: 403 });
   }
 
   const gh = { Authorization: `token ${env.GH_TOKEN}`, "User-Agent": UA, Accept: "application/vnd.github+json" };
-  const rel = await fetch(`https://api.github.com/repos/${REPO}/releases/tags/${encodeURIComponent(tag)}`, { headers: gh });
+  const rel = await fetch(`https://api.github.com/repos/${repo}/releases/tags/${encodeURIComponent(tag)}`, { headers: gh });
   if (rel.status !== 200) return new Response("Not found", { status: 404 });
   const asset = ((await rel.json()).assets || []).find((a) => a.name === name);
   if (!asset) return new Response("Not found", { status: 404 });
 
-  // The asset URL answers with a redirect to a temporary storage link: follow it by hand so the
-  // GitHub token is not sent along, and pass the Range header (resume / seeking) to the real file.
-  const first = await fetch(asset.url, { headers: { ...gh, Accept: "application/octet-stream" }, redirect: "manual" });
-  let upstream = first;
-  const location = first.headers.get("Location");
-  if (first.status >= 300 && first.status < 400 && location) {
-    const headers = {};
-    const range = request.headers.get("Range");
-    if (range) headers.Range = range;
-    upstream = await fetch(location, { method: request.method === "HEAD" ? "HEAD" : "GET", headers });
-  }
+  // Range (resume / seeking) goes to the real file.
+  const upstream = await fetchAsset(env, asset.url, {
+    method: request.method === "HEAD" ? "HEAD" : "GET",
+    range: request.headers.get("Range"),
+  });
   if (!upstream.ok) return new Response("Upstream error", { status: 502 });
 
   const out = new Headers();
