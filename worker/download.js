@@ -7,7 +7,7 @@
 //       made by the Actions workflows (same secret) or by /app/sign. Without a valid signature
 //       the file is not served. The file is streamed from the GitHub release (GH_TOKEN), Range works.
 //
-//   POST /app/sign   (Authorization: token <GitHub token of the owner>)  body {"items":[{"tag","name"}]}
+//   POST /app/sign   (Authorization: token <GitHub token of the owner>)  body {"items":[{"tag","name","repo"?}]}  (repo "yt-downloader": the app's own files)
 //       Returns {"links":[...]} so the YT Bridge app can show working links for the bot's files.
 //       The GitHub token is checked against GitHub itself: only the repo owner is accepted.
 
@@ -114,6 +114,7 @@ export async function handleAppSign(request, env) {
   }
   const items = Array.isArray(body && body.items) ? body.items.slice(0, 200) : [];
   const origin = new URL(request.url).origin;
-  const links = await Promise.all(items.map((it) => signedLink(origin, env, String(it.tag), String(it.name))));
+  const links = await Promise.all(items.map((it) =>
+    (it.repo === "yt-downloader" ? signedYtLink : signedLink)(origin, env, String(it.tag), String(it.name))));
   return new Response(JSON.stringify({ links }), { headers: { "Content-Type": "application/json" } });
 }
