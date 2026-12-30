@@ -3,7 +3,7 @@
 // Admin-only YouTube downloads. The bot does not download anything itself: it runs
 // download.yml of redi2213/yt-downloader (workflow_dispatch + job_id), and the minute
 // cron follows the run and delivers the files of the release "run-<run_id>".
-// yt-downloader is not modified. Releases made for the bot get BOT_MARKER in their
+// The run itself edits the status message with live progress. Releases made for the bot get BOT_MARKER in their
 // description; only those may ever be deleted by the bot.
 
 import { sendMessage, editMessageText, answerCallbackQuery } from "./telegram/client.js";
@@ -104,6 +104,7 @@ async function startDownload(env, info) {
         audio_only: audio ? "true" : "false",
         job_id: jobId,
         storage: "github",
+        progress: `${job.chatId}:${job.messageId}`,
         run_title: `Telegram ${audio ? "audio" : label} ${job.videoId}`,
       },
     }),
@@ -185,6 +186,8 @@ async function followRun(env, job) {
 
   if (run.conclusion !== "success") {
     const text = job.cancelled || run.conclusion === "cancelled" ? "⛔ دانلود یوتیوب لغو شد." : `❌ دانلود یوتیوب ناموفق بود.\n${run.html_url}`;
+    // The run edits this message while downloading, so close it here.
+    await editMessageText(env, job.chatId, job.messageId, job.cancelled ? "⛔ لغو شد." : "⛔ دانلود متوقف شد.", backToMenuKeyboard());
     await finish(env, job, job.cancelled ? null : text);
     return;
   }
@@ -201,6 +204,7 @@ async function followRun(env, job) {
   job.busyUntil = Date.now() + 5 * 60 * 1000;
   await saveJob(env, job);
 
+  await editMessageText(env, job.chatId, job.messageId, "📤 دانلود کامل شد؛ در حال ارسال...");
   for (const asset of release.assets) {
     await deliver(env, job, release.tag_name, asset);
   }
